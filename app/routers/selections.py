@@ -13,7 +13,8 @@ import logging
 from starlette.concurrency import run_in_threadpool
 from datetime import datetime, date
 from decimal import Decimal
-
+import unicodedata
+import re
 from app.auth.dependencies import get_current_user
 from app.database import execute_query, execute_insert, execute_update, get_cursor,execute_x3_query
 from app.schemas.selection import (AffaireX3)
@@ -580,11 +581,10 @@ def _to_date(value) -> Optional[date]:
     except ValueError:
         return None
 
-
 def _marque_a_envoyer(sel: dict) -> str:
-    """Marque réellement envoyée au RPA (même règle qu'avant)."""
-    if sel["marque_conforme"]:
-        return sel.get("marque_demandee") or sel.get("marque_proposee") or ""
+    # priorité à la marque brute validée dans Sage
+    if sel.get("marque_sage"):
+        return sel["marque_sage"]
     return sel.get("marque_proposee") or ""
 
 
@@ -636,6 +636,13 @@ def _marques_article(code_article: str) -> list:
     return [_row_get(r, "XMARQ_0", 1) for r in (rows or []) if _row_get(r, "XMARQ_0", 1) is not None]
 
 
+
+def _cle_marque(s: str) -> str:
+    """Clé de comparaison : sans aucun espace, sans casse, accent normalisé."""
+    s = unicodedata.normalize("NFC", s or "")
+    s = re.sub(r"\s+", "", s)      # supprime tous les espaces (y compris \xa0, tabulations)
+    return s.casefold()
+
 def verifier_selections_avant_bc(selections: list) -> list:
     """Retourne la liste des erreurs (liste vide = tout est OK)."""
     erreurs = []
@@ -673,29 +680,25 @@ def verifier_selections_avant_bc(selections: list) -> list:
             logging.error(f"Vérif tarif {art}: {e}")
             erreurs.append(f"{prefixe} impossible de vérifier le tarif (erreur X3)")
 
-        # 3. Marque (comparaison EXACTE : casse et espaces)
+        # 3. Marque : validation sans espaces/casse, mais on envoie la valeur BRUTE de Sage
         try:
-            marque = _marque_a_envoyer(sel)
+            marque = _marque_a_envoyer(sel)          # marque proposée (origine)
             if art not in cache_marques:
-                cache_marques[art] = _marques_article(art)
+                cache_marques[art] = _marques_article(art)   # valeurs brutes, sans strip
             marques = cache_marques[art]
 
             if not marques:
                 erreurs.append(f"{prefixe} aucune marque référencée dans Sage pour cet article")
-            elif marque not in marques:
-                # Aide au diagnostic : même marque mais écriture différente ?
-                proche = next(
-                    (m for m in marques if m.strip().lower() == marque.strip().lower()),
-                    None
-                )
-                if proche is not None:
+            else:
+                index = {_cle_marque(m): m for m in marques}   # clé normalisée -> valeur brute Sage
+                trouvee = index.get(_cle_marque(marque))
+                if trouvee is None:
                     erreurs.append(
-                        f"{prefixe} marque '{marque}' écrite différemment de Sage : '{proche}'"
+                        f"{prefixe} marque {marque!a} absente de la liste Sage "
+                        f"({', '.join(ascii(m) for m in marques)})"
                     )
                 else:
-                    erreurs.append(
-                        f"{prefixe} marque '{marque}' absente de la liste Sage ({', '.join(marques)})"
-                    )
+                    sel["marque_sage"] = trouvee     # valeur brute, caractère pour caractère
         except Exception as e:
             logging.error(f"Vérif marque {art}: {e}")
             erreurs.append(f"{prefixe} impossible de vérifier la marque (erreur X3)")
